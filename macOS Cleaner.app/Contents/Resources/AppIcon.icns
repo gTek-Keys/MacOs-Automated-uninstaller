@@ -1,0 +1,4 @@
+# This would be a binary .icns file in a real implementation
+# For this demo, we'll create a placeholder text file
+# In production, you would use an actual icon file created with Icon Composer or similar tools
+PLACEHOLDER_ICON_FILE
