@@ -1,0 +1,370 @@
+#!/bin/bash
+
+# macOS Cleaner & Automated Uninstaller
+# A universal .app bundle to clean your macOS system
+# Copyright (c) 2024 gTek-Keys
+
+set -euo pipefail
+
+# Constants
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly RESOURCES_DIR="$SCRIPT_DIR/../Resources"
+readonly LOG_FILE="/tmp/macos_cleaner.log"
+
+# Logging function
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"
+}
+
+# Check if running with admin privileges
+check_admin() {
+    if [[ $EUID -eq 0 ]]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# Request admin privileges if needed
+request_admin() {
+    if ! check_admin; then
+        log "Requesting admin privileges..."
+        osascript -e "do shell script \"$0\" with administrator privileges"
+        exit 0
+    fi
+}
+
+# Show main menu using AppleScript
+show_main_menu() {
+    local choice
+    choice=$(osascript << 'EOF'
+        set menuOptions to {"App Uninstaller", "Developer Cleanup", "Duplicate Finder", "Full System Clean", "Exit"}
+        set selectedOption to (choose from list menuOptions with title "macOS Cleaner" with prompt "Select cleanup option:" default items {"App Uninstaller"})
+        
+        if selectedOption is false then
+            return "Exit"
+        else
+            return selectedOption as string
+        end if
+EOF
+    )
+    echo "$choice"
+}
+
+# App uninstaller function
+uninstall_apps() {
+    log "Starting app uninstaller..."
+    
+    # Get list of installed applications
+    local apps_list
+    apps_list=$(find /Applications -name "*.app" -maxdepth 1 -type d | sort)
+    
+    if [[ -z "$apps_list" ]]; then
+        osascript -e 'display alert "No applications found in /Applications folder."'
+        return
+    fi
+    
+    # Create AppleScript list for app selection
+    local app_names=""
+    while IFS= read -r app_path; do
+        local app_name
+        app_name=$(basename "$app_path" .app)
+        if [[ -n "$app_names" ]]; then
+            app_names="$app_names, \"$app_name\""
+        else
+            app_names="\"$app_name\""
+        fi
+    done <<< "$apps_list"
+    
+    # Show app selection dialog
+    local selected_apps
+    selected_apps=$(osascript << EOF
+        set appList to {$app_names}
+        set selectedApps to (choose from list appList with title "App Uninstaller" with prompt "Select apps to uninstall:" with multiple selections allowed)
+        
+        if selectedApps is false then
+            return ""
+        else
+            set AppleScript's text item delimiters to "|"
+            set result to selectedApps as string
+            set AppleScript's text item delimiters to ""
+            return result
+        end if
+EOF
+    )
+    
+    if [[ -z "$selected_apps" ]]; then
+        return
+    fi
+    
+    # Process selected apps
+    IFS='|' read -ra APPS <<< "$selected_apps"
+    for app_name in "${APPS[@]}"; do
+        uninstall_single_app "$app_name"
+    done
+    
+    osascript -e 'display notification "App uninstallation completed!" with title "macOS Cleaner"'
+}
+
+# Uninstall a single app and its related files
+uninstall_single_app() {
+    local app_name="$1"
+    log "Uninstalling: $app_name"
+    
+    # Define common paths where app files might be located
+    local paths_to_check=(
+        "/Applications/$app_name.app"
+        "$HOME/Library/Preferences/*${app_name,,}*"
+        "$HOME/Library/Caches/*${app_name,,}*"
+        "$HOME/Library/Application Support/$app_name"
+        "$HOME/Library/LaunchAgents/*${app_name,,}*"
+        "/Library/LaunchDaemons/*${app_name,,}*"
+        "/Library/Application Support/$app_name"
+        "/Library/Preferences/*${app_name,,}*"
+    )
+    
+    local files_found=()
+    
+    # Find files to delete
+    for path_pattern in "${paths_to_check[@]}"; do
+        # Use find to handle glob patterns safely
+        while IFS= read -r -d '' file; do
+            if [[ -e "$file" ]]; then
+                files_found+=("$file")
+            fi
+        done < <(find "$(dirname "$path_pattern")" -name "$(basename "$path_pattern")" -print0 2>/dev/null || true)
+    done
+    
+    if [[ ${#files_found[@]} -eq 0 ]]; then
+        log "No files found for $app_name"
+        return
+    fi
+    
+    # Show files to be deleted
+    local files_list=""
+    for file in "${files_found[@]}"; do
+        files_list="$files_list• $file\n"
+    done
+    
+    local confirm
+    confirm=$(osascript << EOF
+        display alert "Files to be deleted for $app_name:" message "$files_list" buttons {"Cancel", "Delete"} default button "Cancel"
+        return button returned of result
+EOF
+    )
+    
+    if [[ "$confirm" == "Delete" ]]; then
+        for file in "${files_found[@]}"; do
+            log "Deleting: $file"
+            rm -rf "$file" 2>/dev/null || true
+        done
+        log "Successfully uninstalled: $app_name"
+    fi
+}
+
+# Developer cleanup function
+developer_cleanup() {
+    log "Starting developer cleanup..."
+    
+    local cleanup_paths=(
+        "$HOME/Library/Developer/Xcode/DerivedData"
+        "$HOME/Library/Developer/Xcode/Archives"
+        "$HOME/Library/Developer/CoreSimulator/Devices"
+        "$HOME/Library/Caches/com.apple.dt.Xcode"
+        "$HOME/Library/Developer/Xcode/iOS DeviceSupport"
+        "$HOME/Library/Developer/Xcode/watchOS DeviceSupport"
+        "$HOME/Library/Developer/Xcode/tvOS DeviceSupport"
+    )
+    
+    local total_size=0
+    local files_found=()
+    
+    # Calculate total size and collect files
+    for path in "${cleanup_paths[@]}"; do
+        if [[ -d "$path" ]]; then
+            local size
+            size=$(du -sk "$path" 2>/dev/null | cut -f1 || echo "0")
+            total_size=$((total_size + size))
+            files_found+=("$path")
+        fi
+    done
+    
+    if [[ ${#files_found[@]} -eq 0 ]]; then
+        osascript -e 'display alert "No developer files found to clean."'
+        return
+    fi
+    
+    local size_mb=$((total_size / 1024))
+    local confirm
+    confirm=$(osascript << EOF
+        display alert "Developer Cleanup" message "Found $size_mb MB of developer files to clean. This includes Xcode caches, derived data, and iOS simulators." buttons {"Cancel", "Clean"} default button "Cancel"
+        return button returned of result
+EOF
+    )
+    
+    if [[ "$confirm" == "Clean" ]]; then
+        for path in "${files_found[@]}"; do
+            log "Cleaning: $path"
+            rm -rf "$path" 2>/dev/null || true
+        done
+        osascript -e 'display notification "Developer cleanup completed!" with title "macOS Cleaner"'
+    fi
+}
+
+# Duplicate finder function
+duplicate_finder() {
+    log "Starting duplicate finder..."
+    
+    # Define file types to search for
+    local file_types=(
+        "pdf" "PDF"
+        "jpg" "jpeg" "JPG" "JPEG"
+        "png" "PNG"
+        "gif" "GIF"
+        "txt" "TXT"
+        "doc" "docx" "DOC" "DOCX"
+        "mp3" "MP3"
+        "mp4" "MP4"
+    )
+    
+    local search_paths=(
+        "$HOME/Documents"
+        "$HOME/Downloads" 
+        "$HOME/Desktop"
+        "$HOME/Pictures"
+    )
+    
+    # Create temp file for duplicate results
+    local temp_file="/tmp/duplicates_$$.txt"
+    
+    # Build find command for file types
+    local find_args=""
+    for ext in "${file_types[@]}"; do
+        if [[ -n "$find_args" ]]; then
+            find_args="$find_args -o"
+        fi
+        find_args="$find_args -name \"*.$ext\""
+    done
+    
+    log "Searching for duplicate files..."
+    
+    # Find duplicates by comparing file hashes
+    for search_path in "${search_paths[@]}"; do
+        if [[ -d "$search_path" ]]; then
+            eval "find \"$search_path\" -type f \\( $find_args \\)" | while IFS= read -r file; do
+                if [[ -f "$file" ]]; then
+                    local hash
+                    hash=$(shasum -a 256 "$file" 2>/dev/null | cut -d' ' -f1)
+                    echo "$hash|$file" >> "$temp_file"
+                fi
+            done
+        fi
+    done
+    
+    if [[ ! -f "$temp_file" ]]; then
+        osascript -e 'display alert "No files found to check for duplicates."'
+        return
+    fi
+    
+    # Find actual duplicates
+    local duplicates_file="/tmp/actual_duplicates_$$.txt"
+    sort "$temp_file" | uniq -d -w 64 > "$duplicates_file"
+    
+    if [[ ! -s "$duplicates_file" ]]; then
+        osascript -e 'display alert "No duplicate files found!"'
+        rm -f "$temp_file" "$duplicates_file"
+        return
+    fi
+    
+    # Show duplicates for review
+    local duplicate_count
+    duplicate_count=$(wc -l < "$duplicates_file")
+    
+    osascript << EOF
+        display alert "Duplicate Finder Results" message "Found $duplicate_count duplicate files. Please review the log file at $duplicates_file before manual deletion." buttons {"OK"}
+EOF
+    
+    # Clean up temp files
+    rm -f "$temp_file"
+    # Keep duplicates_file for user review
+    log "Duplicate files list saved to: $duplicates_file"
+}
+
+# Full system clean function
+full_system_clean() {
+    log "Starting full system clean..."
+    
+    local confirm
+    confirm=$(osascript << 'EOF'
+        display alert "Full System Clean" message "This will perform all cleanup operations:\n• Clean system caches\n• Remove developer files\n• Find duplicates\n\nThis operation may take several minutes." buttons {"Cancel", "Proceed"} default button "Cancel"
+        return button returned of result
+EOF
+    )
+    
+    if [[ "$confirm" == "Proceed" ]]; then
+        # Clean system caches
+        log "Cleaning system caches..."
+        local cache_paths=(
+            "$HOME/Library/Caches"
+            "/Library/Caches"
+            "$HOME/Library/Logs"
+            "/tmp"
+        )
+        
+        for cache_path in "${cache_paths[@]}"; do
+            if [[ -d "$cache_path" ]]; then
+                find "$cache_path" -type f -atime +7 -delete 2>/dev/null || true
+            fi
+        done
+        
+        # Run developer cleanup
+        developer_cleanup
+        
+        # Run duplicate finder
+        duplicate_finder
+        
+        osascript -e 'display notification "Full system clean completed!" with title "macOS Cleaner"'
+    fi
+}
+
+# Main function
+main() {
+    log "macOS Cleaner started"
+    
+    # Show welcome message
+    osascript << 'EOF'
+        display alert "macOS Cleaner & Automated Uninstaller" message "Welcome to macOS Cleaner! This tool will help you:\n\n• Uninstall apps completely\n• Clean developer files\n• Find duplicate documents\n• Perform full system cleanup" buttons {"Continue"} default button "Continue"
+EOF
+    
+    while true; do
+        local choice
+        choice=$(show_main_menu)
+        
+        case "$choice" in
+            "App Uninstaller")
+                uninstall_apps
+                ;;
+            "Developer Cleanup")
+                request_admin
+                developer_cleanup
+                ;;
+            "Duplicate Finder")
+                duplicate_finder
+                ;;
+            "Full System Clean")
+                request_admin
+                full_system_clean
+                ;;
+            "Exit"|"")
+                log "macOS Cleaner exited"
+                exit 0
+                ;;
+            *)
+                log "Unknown option: $choice"
+                ;;
+        esac
+    done
+}
+
+# Run main function
+main "$@"

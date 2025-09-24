@@ -1,0 +1,29 @@
+# Temporary files
+/tmp/
+*.tmp
+*.log
+
+# macOS specific files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Build artifacts
+build/
+dist/
+*.dmg
+*.pkg
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Test outputs
+test_results/
+coverage/
